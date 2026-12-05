@@ -1,74 +1,373 @@
 import "dotenv/config";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import express from "express";
 import { SignJWT, jwtVerify } from "jose";
 import pg from "pg";
 import { Server as SocketIOServer } from "socket.io";
 import { z } from "zod";
 
-const DATABASE_URL = process.env.DATABASE_URL;
-if (!DATABASE_URL) {
-  console.error("[server] DATABASE_URL is required");
-  process.exit(1);
-}
-
-const JWT_SECRET =
-  process.env.JWT_SECRET || crypto.randomBytes(32).toString("hex");
+const DATABASE_URL = process.env.DATABASE_URL || "";
+const JWT_SECRET = process.env.JWT_SECRET || "wasel-local-dev-secret-change-in-prod";
 const secretKey = new TextEncoder().encode(JWT_SECRET);
 
-const needsSsl =
-  DATABASE_URL.includes("sslmode=require") ||
-  DATABASE_URL.includes(".render.com");
+let pool = null;
+const DATA_FILE = path.resolve(process.cwd(), "data.json");
+let localStore = {
+  seq: { users: 1, conversations: 1, messages: 1 },
+  users: [],
+  conversations: [],
+  members: [],
+  messages: [],
+};
 
-const pool = new pg.Pool({
-  connectionString: DATABASE_URL,
-  ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
-});
-
-async function initDatabase() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
-      username VARCHAR(32) NOT NULL UNIQUE,
-      display_name TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      recovery_code_hash TEXT NOT NULL,
-      public_key TEXT NOT NULL,
-      encrypted_key_backup TEXT,
-      avatar_color VARCHAR(16) NOT NULL DEFAULT '#69E5C1',
-      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS conversations (
-      id SERIAL PRIMARY KEY,
-      type VARCHAR(16) NOT NULL DEFAULT 'direct',
-      title TEXT,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS conversation_members (
-      id SERIAL PRIMARY KEY,
-      conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE (conversation_id, user_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS messages (
-      id SERIAL PRIMARY KEY,
-      conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      ciphertext TEXT NOT NULL,
-      nonce TEXT NOT NULL,
-      sender_public_key TEXT NOT NULL,
-      encrypted_keys JSONB NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
+function saveLocalStore() {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(localStore, null, 2));
 }
+
+async function initStorage() {
+  if (DATABASE_URL) {
+    const needsSsl =
+      DATABASE_URL.includes("sslmode=require") ||
+      DATABASE_URL.includes(".render.com");
+    pool = new pg.Pool({
+      connectionString: DATABASE_URL,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+    });
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(32) NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        recovery_code_hash TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        encrypted_key_backup TEXT,
+        avatar_color VARCHAR(16) NOT NULL DEFAULT '#69E5C1',
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS conversations (
+        id SERIAL PRIMARY KEY,
+        type VARCHAR(16) NOT NULL DEFAULT 'direct',
+        title TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS conversation_members (
+        id SERIAL PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (conversation_id, user_id)
+      );
+      CREATE TABLE IF NOT EXISTS messages (
+        id SERIAL PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        ciphertext TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        sender_public_key TEXT NOT NULL,
+        encrypted_keys JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    console.log("[storage] PostgreSQL mode active");
+    return;
+  }
+
+  if (fs.existsSync(DATA_FILE)) {
+    try {
+      localStore = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    } catch {
+      saveLocalStore();
+    }
+  } else {
+    saveLocalStore();
+  }
+  console.log("[storage] Local network mode active (data.json)");
+}
+
+const db = {
+  async findUserByUsername(username) {
+    if (pool) {
+      const { rows } = await pool.query("SELECT * FROM users WHERE username = $1 LIMIT 1", [username]);
+      return rows[0] || null;
+    }
+    return localStore.users.find((u) => u.username === username) || null;
+  },
+  async findUserById(id) {
+    if (pool) {
+      const { rows } = await pool.query("SELECT * FROM users WHERE id = $1 LIMIT 1", [id]);
+      return rows[0] || null;
+    }
+    return localStore.users.find((u) => u.id === id) || null;
+  },
+  async createUser({ username, displayName, passwordHash, recoveryCodeHash, publicKey, avatarColor }) {
+    if (pool) {
+      const { rows } = await pool.query(
+        `INSERT INTO users (username, display_name, password_hash, recovery_code_hash, public_key, avatar_color)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [username, displayName, passwordHash, recoveryCodeHash, publicKey, avatarColor],
+      );
+      return rows[0];
+    }
+    const now = new Date().toISOString();
+    const user = {
+      id: localStore.seq.users++,
+      username,
+      display_name: displayName,
+      password_hash: passwordHash,
+      recovery_code_hash: recoveryCodeHash,
+      public_key: publicKey,
+      encrypted_key_backup: null,
+      avatar_color: avatarColor,
+      last_seen_at: now,
+      created_at: now,
+    };
+    localStore.users.push(user);
+    saveLocalStore();
+    return user;
+  },
+  async updateUserOnLogin(id, publicKey) {
+    if (pool) {
+      const { rows } = await pool.query(
+        "UPDATE users SET public_key = $1, last_seen_at = NOW() WHERE id = $2 RETURNING *",
+        [publicKey, id],
+      );
+      return rows[0];
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) {
+      u.public_key = publicKey;
+      u.last_seen_at = new Date().toISOString();
+      saveLocalStore();
+    }
+    return u;
+  },
+  async updateUserResetPassword(id, { passwordHash, recoveryCodeHash, publicKey }) {
+    if (pool) {
+      const { rows } = await pool.query(
+        `UPDATE users SET password_hash = $1, recovery_code_hash = $2, public_key = $3, last_seen_at = NOW()
+         WHERE id = $4 RETURNING *`,
+        [passwordHash, recoveryCodeHash, publicKey, id],
+      );
+      return rows[0];
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) {
+      u.password_hash = passwordHash;
+      u.recovery_code_hash = recoveryCodeHash;
+      u.public_key = publicKey;
+      u.last_seen_at = new Date().toISOString();
+      saveLocalStore();
+    }
+    return u;
+  },
+  async updateUserBackupKey(id, { encryptedKeyBackup, publicKey }) {
+    if (pool) {
+      await pool.query(
+        `UPDATE users SET encrypted_key_backup = $1, public_key = COALESCE($2, public_key) WHERE id = $3`,
+        [encryptedKeyBackup, publicKey ?? null, id],
+      );
+      return;
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) {
+      u.encrypted_key_backup = encryptedKeyBackup;
+      if (publicKey) u.public_key = publicKey;
+      saveLocalStore();
+    }
+  },
+  async updateDisplayName(id, displayName) {
+    if (pool) {
+      const { rows } = await pool.query(
+        "UPDATE users SET display_name = $1 WHERE id = $2 RETURNING *",
+        [displayName, id],
+      );
+      return rows[0];
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) {
+      u.display_name = displayName;
+      saveLocalStore();
+    }
+    return u;
+  },
+  async touchLastSeen(id) {
+    if (pool) {
+      await pool.query("UPDATE users SET last_seen_at = NOW() WHERE id = $1", [id]).catch(() => {});
+      return;
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) {
+      u.last_seen_at = new Date().toISOString();
+      saveLocalStore();
+    }
+  },
+  async searchUsers(meId, q) {
+    if (pool) {
+      const { rows } = q
+        ? await pool.query(
+            `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
+             FROM users WHERE id <> $1 AND (username ILIKE $2 OR display_name ILIKE $2) LIMIT 30`,
+            [meId, `%${q}%`],
+          )
+        : await pool.query(
+            `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
+             FROM users WHERE id <> $1 LIMIT 30`,
+            [meId],
+          );
+      return rows;
+    }
+    const low = q.toLowerCase();
+    return localStore.users
+      .filter((u) => u.id !== meId && (!low || u.username.includes(low) || u.display_name.toLowerCase().includes(low)))
+      .slice(0, 30);
+  },
+  async getUserChats(meId) {
+    if (pool) {
+      const convRes = await pool.query(
+        `SELECT c.* FROM conversations c
+         INNER JOIN conversation_members cm ON cm.conversation_id = c.id
+         WHERE cm.user_id = $1 ORDER BY c.updated_at DESC`,
+        [meId],
+      );
+      if (convRes.rows.length === 0) return [];
+      const convIds = convRes.rows.map((c) => c.id);
+      const memRes = await pool.query(
+        `SELECT cm.conversation_id, u.id, u.username, u.display_name, u.public_key, u.avatar_color
+         FROM conversation_members cm
+         INNER JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ANY($1::int[])`,
+        [convIds],
+      );
+      return Promise.all(
+        convRes.rows.map(async (conv) => {
+          const lastRes = await pool.query(
+            "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1",
+            [conv.id],
+          );
+          return {
+            conv,
+            members: memRes.rows.filter((m) => m.conversation_id === conv.id),
+            lastMessage: lastRes.rows[0] || null,
+          };
+        }),
+      );
+    }
+
+    const myConvIds = new Set(
+      localStore.members.filter((m) => m.user_id === meId).map((m) => m.conversation_id),
+    );
+    const convs = localStore.conversations
+      .filter((c) => myConvIds.has(c.id))
+      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+
+    return convs.map((conv) => {
+      const memIds = localStore.members
+        .filter((m) => m.conversation_id === conv.id)
+        .map((m) => m.user_id);
+      const members = localStore.users.filter((u) => memIds.includes(u.id));
+      const convMsgs = localStore.messages.filter((m) => m.conversation_id === conv.id);
+      const lastMessage = convMsgs.length > 0 ? convMsgs[convMsgs.length - 1] : null;
+      return { conv, members, lastMessage };
+    });
+  },
+  async findOrCreateDirectChat(meId, targetId) {
+    if (pool) {
+      const existing = await pool.query(
+        `SELECT c.id FROM conversations c
+         INNER JOIN conversation_members cm1 ON cm1.conversation_id = c.id AND cm1.user_id = $1
+         INNER JOIN conversation_members cm2 ON cm2.conversation_id = c.id AND cm2.user_id = $2
+         WHERE c.type = 'direct' LIMIT 1`,
+        [meId, targetId],
+      );
+      if (existing.rows[0]) return { conversationId: existing.rows[0].id, created: false };
+      const ins = await pool.query("INSERT INTO conversations (type) VALUES ('direct') RETURNING id");
+      const convId = ins.rows[0].id;
+      await pool.query(
+        "INSERT INTO conversation_members (conversation_id, user_id) VALUES ($1, $2), ($1, $3)",
+        [convId, meId, targetId],
+      );
+      return { conversationId: convId, created: true };
+    }
+
+    for (const conv of localStore.conversations) {
+      if (conv.type !== "direct") continue;
+      const memIds = localStore.members
+        .filter((m) => m.conversation_id === conv.id)
+        .map((m) => m.user_id);
+      if (memIds.includes(meId) && memIds.includes(targetId)) {
+        return { conversationId: conv.id, created: false };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const convId = localStore.seq.conversations++;
+    localStore.conversations.push({ id: convId, type: "direct", title: null, created_at: now, updated_at: now });
+    localStore.members.push({ conversation_id: convId, user_id: meId });
+    localStore.members.push({ conversation_id: convId, user_id: targetId });
+    saveLocalStore();
+    return { conversationId: convId, created: true };
+  },
+  async getConversationMembers(convId) {
+    if (pool) {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.username, u.display_name, u.public_key, u.avatar_color
+         FROM conversation_members cm
+         INNER JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = $1`,
+        [convId],
+      );
+      return rows;
+    }
+    const memIds = localStore.members
+      .filter((m) => m.conversation_id === convId)
+      .map((m) => m.user_id);
+    return localStore.users.filter((u) => memIds.includes(u.id));
+  },
+  async getConversationMessages(convId) {
+    if (pool) {
+      const { rows } = await pool.query(
+        "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 100",
+        [convId],
+      );
+      return rows;
+    }
+    return localStore.messages.filter((m) => m.conversation_id === convId).slice(-100);
+  },
+  async createMessage({ conversationId, senderId, ciphertext, nonce, senderPublicKey, encryptedKeys }) {
+    if (pool) {
+      const ins = await pool.query(
+        `INSERT INTO messages (conversation_id, sender_id, ciphertext, nonce, sender_public_key, encrypted_keys)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [conversationId, senderId, ciphertext, nonce, senderPublicKey, JSON.stringify(encryptedKeys)],
+      );
+      await pool.query("UPDATE conversations SET updated_at = NOW() WHERE id = $1", [conversationId]);
+      return ins.rows[0];
+    }
+    const now = new Date().toISOString();
+    const msg = {
+      id: localStore.seq.messages++,
+      conversation_id: conversationId,
+      sender_id: senderId,
+      ciphertext,
+      nonce,
+      sender_public_key: senderPublicKey,
+      encrypted_keys: encryptedKeys,
+      created_at: now,
+    };
+    localStore.messages.push(msg);
+    const conv = localStore.conversations.find((c) => c.id === conversationId);
+    if (conv) conv.updated_at = now;
+    saveLocalStore();
+    return msg;
+  },
+};
 
 function hashSecret(value) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -169,32 +468,19 @@ app.set("trust proxy", 1);
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", process.env.CORS_ORIGIN || "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-  res.header(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Wasel-Proxy, X-Wasel-Target",
-  );
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Wasel-Proxy, X-Wasel-Target");
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
     return;
   }
   next();
 });
-
 app.use(express.json({ limit: "2mb" }));
 
-app.get("/", (_req, res) => {
-  res.json({ ok: true, service: "Wasel Chat Cloud Server" });
-});
+app.get("/", (_req, res) => res.json({ ok: true, service: "Wasel Chat Server" }));
+app.get("/api/ping", (_req, res) => res.json({ ok: true, service: "waselchat", time: Date.now() }));
+app.get("/api/health", (_req, res) => res.json({ ok: true, timestamp: Date.now() }));
 
-app.get("/api/ping", (_req, res) => {
-  res.json({ ok: true, service: "waselchat", time: Date.now() });
-});
-
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, timestamp: Date.now() });
-});
-
-// --- مسارات المصادقة واسترداد الحساب ---
 app.post("/api/auth/register", wrap(async (req, res) => {
   const schema = z.object({
     username: usernameSchema,
@@ -207,23 +493,21 @@ app.post("/api/auth/register", wrap(async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
     return;
   }
-
   const { username, password, displayName, publicKey } = parsed.data;
-  const existing = await pool.query("SELECT id FROM users WHERE username = $1 LIMIT 1", [username]);
-  if (existing.rows.length > 0) {
+  if (await db.findUserByUsername(username)) {
     res.status(409).json({ error: "اسم المستخدم محجوز بالفعل" });
     return;
   }
-
   const recoveryCode = generateRecoveryCode();
   const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-  const { rows } = await pool.query(
-    `INSERT INTO users (username, display_name, password_hash, recovery_code_hash, public_key, avatar_color)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-    [username, displayName || username, hashSecret(password), hashSecret(recoveryCode), publicKey, color],
-  );
-
-  const user = rows[0];
+  const user = await db.createUser({
+    username,
+    displayName: displayName || username,
+    passwordHash: hashSecret(password),
+    recoveryCodeHash: hashSecret(recoveryCode),
+    publicKey,
+    avatarColor: color,
+  });
   const token = await signAuthToken(user.id, user.username);
   res.status(201).json({ token, user: serializeUser(user), recoveryCode });
 }));
@@ -239,23 +523,15 @@ app.post("/api/auth/login", wrap(async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
     return;
   }
-
   const { username, password, publicKey } = parsed.data;
-  const { rows } = await pool.query("SELECT * FROM users WHERE username = $1 LIMIT 1", [username]);
-  let user = rows[0];
+  let user = await db.findUserByUsername(username);
   if (!user || !verifySecret(password, user.password_hash)) {
     res.status(401).json({ error: "اسم المستخدم أو كلمة المرور غير صحيحة" });
     return;
   }
-
   if (publicKey && publicKey !== user.public_key && !user.encrypted_key_backup) {
-    const upd = await pool.query(
-      "UPDATE users SET public_key = $1, last_seen_at = NOW() WHERE id = $2 RETURNING *",
-      [publicKey, user.id],
-    );
-    user = upd.rows[0];
+    user = await db.updateUserOnLogin(user.id, publicKey);
   }
-
   const token = await signAuthToken(user.id, user.username);
   res.json({ token, user: serializeUser(user) });
 }));
@@ -272,53 +548,41 @@ app.post("/api/auth/reset-password", wrap(async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
     return;
   }
-
   const { username, recoveryCode, newPassword, publicKey } = parsed.data;
-  const { rows } = await pool.query("SELECT * FROM users WHERE username = $1 LIMIT 1", [username]);
-  const user = rows[0];
+  const user = await db.findUserByUsername(username);
   if (!user || !verifySecret(recoveryCode.trim().toUpperCase(), user.recovery_code_hash)) {
     res.status(401).json({ error: "اسم المستخدم أو رمز الاسترداد غير صحيح" });
     return;
   }
-
   const newRecoveryCode = generateRecoveryCode();
   const nextPubKey = publicKey && !user.encrypted_key_backup ? publicKey : user.public_key;
-  const upd = await pool.query(
-    `UPDATE users SET password_hash = $1, recovery_code_hash = $2, public_key = $3, last_seen_at = NOW()
-     WHERE id = $4 RETURNING *`,
-    [hashSecret(newPassword), hashSecret(newRecoveryCode), nextPubKey, user.id],
-  );
-
-  const updated = upd.rows[0];
+  const updated = await db.updateUserResetPassword(user.id, {
+    passwordHash: hashSecret(newPassword),
+    recoveryCodeHash: hashSecret(newRecoveryCode),
+    publicKey: nextPubKey,
+  });
   const token = await signAuthToken(updated.id, updated.username);
   res.json({ token, user: serializeUser(updated), newRecoveryCode });
 }));
 
 app.post("/api/auth/backup-key", requireAuth, wrap(async (req, res) => {
-  const schema = z.object({
-    encryptedKeyBackup: z.string().min(16),
-    publicKey: z.string().min(16).optional(),
-  });
+  const schema = z.object({ encryptedKeyBackup: z.string().min(16), publicKey: z.string().min(16).optional() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "بيانات النسخ الاحتياطي غير صالحة" });
     return;
   }
-
-  await pool.query(
-    `UPDATE users SET encrypted_key_backup = $1, public_key = COALESCE($2, public_key) WHERE id = $3`,
-    [parsed.data.encryptedKeyBackup, parsed.data.publicKey ?? null, req.auth.userId],
-  );
+  await db.updateUserBackupKey(req.auth.userId, parsed.data);
   res.json({ ok: true });
 }));
 
 app.get("/api/auth/me", requireAuth, wrap(async (req, res) => {
-  const { rows } = await pool.query("SELECT * FROM users WHERE id = $1 LIMIT 1", [req.auth.userId]);
-  if (!rows[0]) {
+  const user = await db.findUserById(req.auth.userId);
+  if (!user) {
     res.status(404).json({ error: "المستخدم غير موجود" });
     return;
   }
-  res.json({ user: serializeUser(rows[0]) });
+  res.json({ user: serializeUser(user) });
 }));
 
 app.patch("/api/auth/profile", requireAuth, wrap(async (req, res) => {
@@ -328,14 +592,10 @@ app.patch("/api/auth/profile", requireAuth, wrap(async (req, res) => {
     res.status(400).json({ error: "الاسم غير صالح" });
     return;
   }
-  const { rows } = await pool.query(
-    "UPDATE users SET display_name = $1 WHERE id = $2 RETURNING *",
-    [parsed.data.displayName, req.auth.userId],
-  );
-  res.json({ user: serializeUser(rows[0]) });
+  const updated = await db.updateDisplayName(req.auth.userId, parsed.data.displayName);
+  res.json({ user: serializeUser(updated) });
 }));
 
-// --- Socket.io للحضور والكتابة والرسائل الفورية ---
 const onlineSockets = new Map();
 const isUserOnline = (userId) => (onlineSockets.get(userId)?.size ?? 0) > 0;
 
@@ -363,14 +623,11 @@ io.on("connection", (socket) => {
 
   socket.on("typing:update", async (payload) => {
     if (!payload || typeof payload.conversationId !== "number") return;
-    const { rows } = await pool.query(
-      "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
-      [payload.conversationId],
-    );
-    if (!rows.some((r) => r.user_id === userId)) return;
-    for (const r of rows) {
-      if (r.user_id !== userId) {
-        io.to(`user:${r.user_id}`).emit("typing:update", {
+    const members = await db.getConversationMembers(payload.conversationId);
+    if (!members.some((m) => m.id === userId)) return;
+    for (const m of members) {
+      if (m.id !== userId) {
+        io.to(`user:${m.id}`).emit("typing:update", {
           conversationId: payload.conversationId,
           userId,
           typing: Boolean(payload.typing),
@@ -385,29 +642,16 @@ io.on("connection", (socket) => {
       current.delete(socket.id);
       if (current.size === 0) {
         onlineSockets.delete(userId);
-        await pool.query("UPDATE users SET last_seen_at = NOW() WHERE id = $1", [userId]).catch(() => {});
+        await db.touchLastSeen(userId);
         io.emit("presence:update", { userId, online: false });
       }
     }
   });
 });
 
-// --- مسارات المستخدمين والمحادثات والرسائل المشفرة ---
 app.get("/api/users/search", requireAuth, wrap(async (req, res) => {
   const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
-  const me = req.auth.userId;
-  const { rows } = q
-    ? await pool.query(
-        `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
-         FROM users WHERE id <> $1 AND (username ILIKE $2 OR display_name ILIKE $2) LIMIT 30`,
-        [me, `%${q}%`],
-      )
-    : await pool.query(
-        `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
-         FROM users WHERE id <> $1 LIMIT 30`,
-        [me],
-      );
-
+  const rows = await db.searchUsers(req.auth.userId, q);
   res.json({
     users: rows.map((u) => ({
       id: u.id,
@@ -422,57 +666,24 @@ app.get("/api/users/search", requireAuth, wrap(async (req, res) => {
 }));
 
 app.get("/api/chats", requireAuth, wrap(async (req, res) => {
-  const me = req.auth.userId;
-  const convRes = await pool.query(
-    `SELECT c.* FROM conversations c
-     INNER JOIN conversation_members cm ON cm.conversation_id = c.id
-     WHERE cm.user_id = $1 ORDER BY c.updated_at DESC`,
-    [me],
-  );
-  if (convRes.rows.length === 0) {
-    res.json({ chats: [] });
-    return;
-  }
-
-  const convIds = convRes.rows.map((c) => c.id);
-  const memRes = await pool.query(
-    `SELECT cm.conversation_id, u.id, u.username, u.display_name, u.public_key, u.avatar_color
-     FROM conversation_members cm
-     INNER JOIN users u ON u.id = cm.user_id
-     WHERE cm.conversation_id = ANY($1::int[])`,
-    [convIds],
-  );
-
-  const chats = await Promise.all(
-    convRes.rows.map(async (conv) => {
-      const members = memRes.rows
-        .filter((m) => m.conversation_id === conv.id)
-        .map((m) => ({
-          id: m.id,
-          username: m.username,
-          displayName: m.display_name,
-          publicKey: m.public_key,
-          avatarColor: m.avatar_color,
-          online: isUserOnline(m.id),
-        }));
-
-      const lastMsgRes = await pool.query(
-        "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1",
-        [conv.id],
-      );
-
-      return {
-        id: conv.id,
-        type: conv.type,
-        title: conv.title,
-        updatedAt: conv.updated_at,
-        members,
-        lastMessage: lastMsgRes.rows[0] ? serializeMessage(lastMsgRes.rows[0]) : null,
-      };
-    }),
-  );
-
-  res.json({ chats });
+  const items = await db.getUserChats(req.auth.userId);
+  res.json({
+    chats: items.map(({ conv, members, lastMessage }) => ({
+      id: conv.id,
+      type: conv.type,
+      title: conv.title,
+      updatedAt: conv.updated_at,
+      members: members.map((m) => ({
+        id: m.id,
+        username: m.username,
+        displayName: m.display_name,
+        publicKey: m.public_key,
+        avatarColor: m.avatar_color,
+        online: isUserOnline(m.id),
+      })),
+      lastMessage: lastMessage ? serializeMessage(lastMessage) : null,
+    })),
+  });
 }));
 
 app.post("/api/chats/direct", requireAuth, wrap(async (req, res) => {
@@ -482,41 +693,19 @@ app.post("/api/chats/direct", requireAuth, wrap(async (req, res) => {
     res.status(400).json({ error: "معرف المستخدم غير صالح" });
     return;
   }
-
   const me = req.auth.userId;
   const targetId = parsed.data.targetUserId;
   if (me === targetId) {
     res.status(400).json({ error: "لا يمكنك بدء محادثة مع نفسك" });
     return;
   }
-
-  const targetRes = await pool.query("SELECT id FROM users WHERE id = $1 LIMIT 1", [targetId]);
-  if (targetRes.rows.length === 0) {
+  const target = await db.findUserById(targetId);
+  if (!target) {
     res.status(404).json({ error: "المستخدم غير موجود" });
     return;
   }
-
-  const existing = await pool.query(
-    `SELECT c.id FROM conversations c
-     INNER JOIN conversation_members cm1 ON cm1.conversation_id = c.id AND cm1.user_id = $1
-     INNER JOIN conversation_members cm2 ON cm2.conversation_id = c.id AND cm2.user_id = $2
-     WHERE c.type = 'direct' LIMIT 1`,
-    [me, targetId],
-  );
-  if (existing.rows[0]) {
-    res.json({ conversationId: existing.rows[0].id });
-    return;
-  }
-
-  const created = await pool.query(
-    "INSERT INTO conversations (type) VALUES ('direct') RETURNING id",
-  );
-  const convId = created.rows[0].id;
-  await pool.query(
-    "INSERT INTO conversation_members (conversation_id, user_id) VALUES ($1, $2), ($1, $3)",
-    [convId, me, targetId],
-  );
-  res.status(201).json({ conversationId: convId });
+  const { conversationId, created } = await db.findOrCreateDirectChat(me, targetId);
+  res.status(created ? 201 : 200).json({ conversationId });
 }));
 
 app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
@@ -526,28 +715,16 @@ app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
     res.status(400).json({ error: "معرف المحادثة غير صالح" });
     return;
   }
-
-  const memRes = await pool.query(
-    `SELECT u.id, u.username, u.display_name, u.public_key, u.avatar_color
-     FROM conversation_members cm
-     INNER JOIN users u ON u.id = cm.user_id
-     WHERE cm.conversation_id = $1`,
-    [convId],
-  );
-  if (!memRes.rows.some((m) => m.id === me)) {
+  const members = await db.getConversationMembers(convId);
+  if (!members.some((m) => m.id === me)) {
     res.status(403).json({ error: "غير مصرح لك بالوصول لهذه المحادثة" });
     return;
   }
-
-  const msgRes = await pool.query(
-    "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 100",
-    [convId],
-  );
-
+  const msgs = await db.getConversationMessages(convId);
   res.json({
     chat: {
       id: convId,
-      members: memRes.rows.map((m) => ({
+      members: members.map((m) => ({
         id: m.id,
         username: m.username,
         displayName: m.display_name,
@@ -556,7 +733,7 @@ app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
         online: isUserOnline(m.id),
       })),
     },
-    messages: msgRes.rows.map(serializeMessage),
+    messages: msgs.map(serializeMessage),
   });
 }));
 
@@ -567,7 +744,6 @@ app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
     res.status(400).json({ error: "معرف المحادثة غير صالح" });
     return;
   }
-
   const schema = z.object({
     ciphertext: z.string().min(4),
     nonce: z.string().min(8),
@@ -579,50 +755,45 @@ app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
     res.status(400).json({ error: "صيغة الرسالة المشفرة غير صالحة" });
     return;
   }
-
-  const memRes = await pool.query(
-    "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
-    [convId],
-  );
-  if (!memRes.rows.some((m) => m.user_id === me)) {
+  const members = await db.getConversationMembers(convId);
+  if (!members.some((m) => m.id === me)) {
     res.status(403).json({ error: "غير مصرح لك بالإرسال في هذه المحادثة" });
     return;
   }
-
-  const ins = await pool.query(
-    `INSERT INTO messages (conversation_id, sender_id, ciphertext, nonce, sender_public_key, encrypted_keys)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-    [
-      convId,
-      me,
-      parsed.data.ciphertext,
-      parsed.data.nonce,
-      parsed.data.senderPublicKey,
-      JSON.stringify(parsed.data.encryptedKeys),
-    ],
-  );
-  await pool.query("UPDATE conversations SET updated_at = NOW() WHERE id = $1", [convId]);
-
-  const saved = serializeMessage(ins.rows[0]);
-  for (const m of memRes.rows) {
-    io.to(`user:${m.user_id}`).emit("message:new", saved);
+  const row = await db.createMessage({
+    conversationId: convId,
+    senderId: me,
+    ...parsed.data,
+  });
+  const saved = serializeMessage(row);
+  for (const m of members) {
+    io.to(`user:${m.id}`).emit("message:new", saved);
   }
   res.status(201).json({ message: saved });
 }));
 
 app.use((err, _req, res, _next) => {
-  console.error("[server] unhandled error:", err?.message || "unknown");
+  console.error("[server] error:", err?.message || "unknown");
   res.status(500).json({ error: "حدث خطأ داخلي في الخادم" });
 });
 
 const port = Number(process.env.PORT || 3000);
-initDatabase()
+initStorage()
   .then(() => {
     httpServer.listen(port, "0.0.0.0", () => {
-      console.log(`[server-waselchat] listening on 0.0.0.0:${port}`);
+      console.log(`\n🚀 [server-waselchat] يعمل الآن على المنفذ ${port}`);
+      console.log(`   • على نفس الهاتف: http://127.0.0.1:${port}`);
+      const nets = os.networkInterfaces();
+      for (const name of Object.keys(nets)) {
+        for (const net of nets[name] || []) {
+          if (net.family === "IPv4" && !net.internal) {
+            console.log(`   • على شبكة الواي فاي: http://${net.address}:${port}`);
+          }
+        }
+      }
     });
   })
   .catch((err) => {
-    console.error("[server] database init failed:", err);
+    console.error("[server] init failed:", err);
     process.exit(1);
   });
