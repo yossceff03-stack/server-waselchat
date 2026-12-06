@@ -85,6 +85,8 @@ async function initStorage() {
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64);
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_json JSONB NOT NULL DEFAULT '{"showLastSeen":true,"showReadReceipts":true,"showTyping":true}'::jsonb;
       CREATE TABLE IF NOT EXISTS media_blobs (
         id VARCHAR(64) PRIMARY KEY,
         uploader_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -506,6 +508,8 @@ function serializeUser(u) {
     publicKey: u.public_key,
     avatarColor: u.avatar_color,
     encryptedKeyBackup: u.encrypted_key_backup ?? null,
+    bio: u.bio ?? "",
+    privacy: u.privacy_json ?? { showLastSeen: true, showReadReceipts: true, showTyping: true },
   };
 }
 
@@ -557,7 +561,7 @@ app.use((req, res, next) => {
   if (req.method === "OPTIONS") { res.sendStatus(204); return; }
   next();
 });
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({ limit: "30mb" }));
 
 app.get("/", (_req, res) => res.json({ ok: true, service: "Wasel Chat Server" }));
 app.get("/api/ping", (_req, res) => res.json({ ok: true, service: "waselchat", time: Date.now() }));
@@ -644,11 +648,99 @@ app.get("/api/auth/me", requireAuth, wrap(async (req, res) => {
 }));
 
 app.patch("/api/auth/profile", requireAuth, wrap(async (req, res) => {
-  const schema = z.object({ displayName: z.string().trim().min(1).max(60) });
+  const schema = z.object({
+    displayName: z.string().trim().min(1).max(60).optional(),
+    bio: z.string().trim().max(160).optional(),
+    privacy: z.object({
+      showLastSeen: z.boolean(),
+      showReadReceipts: z.boolean(),
+      showTyping: z.boolean(),
+    }).optional(),
+  });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: "الاسم غير صالح" }); return; }
-  const updated = await db.updateDisplayName(req.auth.userId, parsed.data.displayName);
-  res.json({ user: serializeUser(updated) });
+  if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
+  const user = await db.findUserById(req.auth.userId);
+  if (!user) { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
+  const nextName = parsed.data.displayName ?? user.display_name;
+  const nextBio = parsed.data.bio ?? user.bio ?? "";
+  const nextPrivacy = parsed.data.privacy ?? user.privacy_json ?? { showLastSeen: true, showReadReceipts: true, showTyping: true };
+  if (pool) {
+    const { rows } = await pool.query(
+      "UPDATE users SET display_name = $1, bio = $2, privacy_json = $3 WHERE id = $4 RETURNING *",
+      [nextName, nextBio, JSON.stringify(nextPrivacy), req.auth.userId],
+    );
+    res.json({ user: serializeUser(rows[0]) });
+    return;
+  }
+  user.display_name = nextName;
+  user.bio = nextBio;
+  user.privacy_json = nextPrivacy;
+  saveLocalStore();
+  res.json({ user: serializeUser(user) });
+}));
+
+app.post("/api/auth/change-password", requireAuth, wrap(async (req, res) => {
+  const schema = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(6) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل" }); return; }
+  const user = await db.findUserById(req.auth.userId);
+  if (!user || !verifySecret(parsed.data.currentPassword, user.password_hash)) {
+    res.status(401).json({ error: "كلمة المرور الحالية غير صحيحة" }); return;
+  }
+  const newHash = hashSecret(parsed.data.newPassword);
+  if (pool) {
+    await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [newHash, user.id]);
+  } else {
+    user.password_hash = newHash;
+    saveLocalStore();
+  }
+  res.json({ ok: true });
+}));
+
+app.post("/api/auth/regenerate-recovery", requireAuth, wrap(async (req, res) => {
+  const newCode = generateRecoveryCode();
+  const newHash = hashSecret(newCode);
+  if (pool) {
+    await pool.query("UPDATE users SET recovery_code_hash = $1 WHERE id = $2", [newHash, req.auth.userId]);
+  } else {
+    const user = await db.findUserById(req.auth.userId);
+    if (user) { user.recovery_code_hash = newHash; saveLocalStore(); }
+  }
+  res.json({ recoveryCode: newCode });
+}));
+
+app.delete("/api/auth/account", requireAuth, wrap(async (req, res) => {
+  const me = req.auth.userId;
+  if (pool) {
+    await pool.query("DELETE FROM users WHERE id = $1", [me]);
+  } else {
+    localStore.users = localStore.users.filter((u) => u.id !== me);
+    localStore.members = localStore.members.filter((m) => m.user_id !== me);
+    saveLocalStore();
+  }
+  res.json({ ok: true });
+}));
+
+app.delete("/api/chats/:id/messages/:msgId", requireAuth, wrap(async (req, res) => {
+  const convId = Number(req.params.id);
+  const msgId = Number(req.params.msgId);
+  const me = req.auth.userId;
+  const members = await db.getConversationMembers(convId);
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
+  if (pool) {
+    const del = await pool.query(
+      "DELETE FROM messages WHERE id = $1 AND conversation_id = $2 AND sender_id = $3 RETURNING id",
+      [msgId, convId, me],
+    );
+    if (del.rows.length === 0) { res.status(404).json({ error: "لا يمكن حذف هذه الرسالة" }); return; }
+  } else {
+    const idx = localStore.messages.findIndex((m) => m.id === msgId && m.conversation_id === convId && m.sender_id === me);
+    if (idx === -1) { res.status(404).json({ error: "لا يمكن حذف هذه الرسالة" }); return; }
+    localStore.messages.splice(idx, 1);
+    saveLocalStore();
+  }
+  for (const m of members) io.to(`user:${m.id}`).emit("message:deleted", { conversationId: convId, messageId: msgId });
+  res.json({ ok: true });
 }));
 
 const onlineSockets = new Map();
@@ -782,7 +874,7 @@ app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
   if (!Number.isInteger(convId) || convId <= 0) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const schema = z.object({
     clientMsgId: z.string().max(64).optional(),
-    msgType: z.enum(["text", "image", "audio", "file"]).optional(),
+    msgType: z.enum(["text", "image", "video", "audio", "music", "file"]).optional(),
     mediaId: z.string().max(64).optional(),
     ciphertext: z.string().min(4),
     nonce: z.string().min(8),
@@ -833,7 +925,7 @@ app.post("/api/media", requireAuth, wrap(async (req, res) => {
     nonce: z.string().min(8),
     mimeType: z.string().min(1).max(120),
     fileName: z.string().min(1).max(200),
-    sizeBytes: z.number().int().nonnegative().max(11 * 1024 * 1024),
+    sizeBytes: z.number().int().nonnegative().max(22 * 1024 * 1024),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: "حجم أو صيغة الملف غير مدعومة (الحد الأقصى 10MB)" }); return; }
