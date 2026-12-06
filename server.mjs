@@ -13,6 +13,7 @@ import { z } from "zod";
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const JWT_SECRET = process.env.JWT_SECRET || "wasel-local-dev-secret-change-in-prod";
 const secretKey = new TextEncoder().encode(JWT_SECRET);
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 
 let pool = null;
 const DATA_FILE = path.resolve(process.cwd(), "data.json");
@@ -23,17 +24,36 @@ let localStore = {
   members: [],
   messages: [],
   media: [],
+  blocks: [],
 };
 
 function saveLocalStore() {
   fs.writeFileSync(DATA_FILE, JSON.stringify(localStore, null, 2));
 }
 
+async function cleanupExpiredServerData() {
+  try {
+    if (pool) {
+      await pool.query("DELETE FROM messages WHERE created_at < NOW() - INTERVAL '3 days'");
+      await pool.query("DELETE FROM media_blobs WHERE created_at < NOW() - INTERVAL '3 days'");
+    } else {
+      const cutoff = Date.now() - THREE_DAYS_MS;
+      const beforeMsgs = localStore.messages.length;
+      const beforeMedia = localStore.media.length;
+      localStore.messages = localStore.messages.filter((m) => new Date(m.created_at).getTime() >= cutoff);
+      localStore.media = localStore.media.filter((m) => new Date(m.created_at).getTime() >= cutoff);
+      if (localStore.messages.length !== beforeMsgs || localStore.media.length !== beforeMedia) {
+        saveLocalStore();
+      }
+    }
+  } catch (err) {
+    console.error("[cleanup] error:", err?.message || "failed");
+  }
+}
+
 async function initStorage() {
   if (DATABASE_URL) {
-    const needsSsl =
-      DATABASE_URL.includes("sslmode=require") ||
-      DATABASE_URL.includes(".render.com");
+    const needsSsl = DATABASE_URL.includes("sslmode=require") || DATABASE_URL.includes(".render.com");
     pool = new pg.Pool({
       connectionString: DATABASE_URL,
       ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
@@ -48,8 +68,18 @@ async function initStorage() {
         public_key TEXT NOT NULL,
         encrypted_key_backup TEXT,
         avatar_color VARCHAR(16) NOT NULL DEFAULT '#69E5C1',
+        show_online BOOLEAN NOT NULL DEFAULT TRUE,
+        show_read_receipts BOOLEAN NOT NULL DEFAULT TRUE,
         last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS show_online BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS show_read_receipts BOOLEAN NOT NULL DEFAULT TRUE;
+      CREATE TABLE IF NOT EXISTS user_blocks (
+        blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (blocker_id, blocked_id)
       );
       CREATE TABLE IF NOT EXISTS conversations (
         id SERIAL PRIMARY KEY,
@@ -85,11 +115,10 @@ async function initStorage() {
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64);
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_json JSONB NOT NULL DEFAULT '{"showLastSeen":true,"showReadReceipts":true,"showTyping":true}'::jsonb;
       CREATE TABLE IF NOT EXISTS media_blobs (
         id VARCHAR(64) PRIMARY KEY,
         uploader_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        conversation_id INTEGER,
         mime_type TEXT NOT NULL,
         file_name TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
@@ -97,22 +126,27 @@ async function initStorage() {
         nonce TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE media_blobs ADD COLUMN IF NOT EXISTS conversation_id INTEGER;
     `);
-    console.log("[storage] PostgreSQL mode active");
+    await cleanupExpiredServerData();
+    setInterval(() => void cleanupExpiredServerData(), 60 * 60 * 1000);
+    console.log("[storage] PostgreSQL active (3-day auto-cleanup enabled)");
     return;
   }
 
   if (fs.existsSync(DATA_FILE)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-      localStore = { media: [], ...parsed };
+      localStore = { media: [], blocks: [], ...parsed };
     } catch {
       saveLocalStore();
     }
   } else {
     saveLocalStore();
   }
-  console.log("[storage] Local network mode active (data.json)");
+  await cleanupExpiredServerData();
+  setInterval(() => void cleanupExpiredServerData(), 60 * 60 * 1000);
+  console.log("[storage] Local mode active (data.json, 3-day auto-cleanup enabled)");
 }
 
 const db = {
@@ -149,6 +183,8 @@ const db = {
       public_key: publicKey,
       encrypted_key_backup: null,
       avatar_color: avatarColor,
+      show_online: true,
+      show_read_receipts: true,
       last_seen_at: now,
       created_at: now,
     };
@@ -165,11 +201,7 @@ const db = {
       return rows[0];
     }
     const u = localStore.users.find((x) => x.id === id);
-    if (u) {
-      u.public_key = publicKey;
-      u.last_seen_at = new Date().toISOString();
-      saveLocalStore();
-    }
+    if (u) { u.public_key = publicKey; u.last_seen_at = new Date().toISOString(); saveLocalStore(); }
     return u;
   },
   async updateUserResetPassword(id, { passwordHash, recoveryCodeHash, publicKey }) {
@@ -194,32 +226,42 @@ const db = {
   async updateUserBackupKey(id, { encryptedKeyBackup, publicKey }) {
     if (pool) {
       await pool.query(
-        `UPDATE users SET encrypted_key_backup = $1, public_key = COALESCE($2, public_key) WHERE id = $3`,
+        "UPDATE users SET encrypted_key_backup = $1, public_key = COALESCE($2, public_key) WHERE id = $3",
         [encryptedKeyBackup, publicKey ?? null, id],
       );
       return;
     }
     const u = localStore.users.find((x) => x.id === id);
-    if (u) {
-      u.encrypted_key_backup = encryptedKeyBackup;
-      if (publicKey) u.public_key = publicKey;
-      saveLocalStore();
-    }
+    if (u) { u.encrypted_key_backup = encryptedKeyBackup; if (publicKey) u.public_key = publicKey; saveLocalStore(); }
   },
-  async updateDisplayName(id, displayName) {
+  async updateUserSettings(id, patch) {
     if (pool) {
       const { rows } = await pool.query(
-        "UPDATE users SET display_name = $1 WHERE id = $2 RETURNING *",
-        [displayName, id],
+        `UPDATE users SET
+           display_name = COALESCE($1, display_name),
+           show_online = COALESCE($2, show_online),
+           show_read_receipts = COALESCE($3, show_read_receipts)
+         WHERE id = $4 RETURNING *`,
+        [patch.displayName ?? null, patch.showOnline ?? null, patch.showReadReceipts ?? null, id],
       );
       return rows[0];
     }
     const u = localStore.users.find((x) => x.id === id);
     if (u) {
-      u.display_name = displayName;
+      if (patch.displayName !== undefined) u.display_name = patch.displayName;
+      if (patch.showOnline !== undefined) u.show_online = patch.showOnline;
+      if (patch.showReadReceipts !== undefined) u.show_read_receipts = patch.showReadReceipts;
       saveLocalStore();
     }
     return u;
+  },
+  async updatePasswordHash(id, passwordHash) {
+    if (pool) {
+      await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, id]);
+      return;
+    }
+    const u = localStore.users.find((x) => x.id === id);
+    if (u) { u.password_hash = passwordHash; saveLocalStore(); }
   },
   async touchLastSeen(id) {
     if (pool) {
@@ -227,21 +269,63 @@ const db = {
       return;
     }
     const u = localStore.users.find((x) => x.id === id);
-    if (u) {
-      u.last_seen_at = new Date().toISOString();
-      saveLocalStore();
+    if (u) { u.last_seen_at = new Date().toISOString(); saveLocalStore(); }
+  },
+  async isBlocked(a, b) {
+    if (pool) {
+      const { rows } = await pool.query(
+        "SELECT 1 FROM user_blocks WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1) LIMIT 1",
+        [a, b],
+      );
+      return rows.length > 0;
     }
+    return localStore.blocks.some(
+      (bl) => (bl.blocker_id === a && bl.blocked_id === b) || (bl.blocker_id === b && bl.blocked_id === a),
+    );
+  },
+  async setBlock(blockerId, blockedId, blocked) {
+    if (pool) {
+      if (blocked) {
+        await pool.query(
+          "INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+          [blockerId, blockedId],
+        );
+      } else {
+        await pool.query("DELETE FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2", [blockerId, blockedId]);
+      }
+      return;
+    }
+    if (blocked) {
+      if (!localStore.blocks.some((b) => b.blocker_id === blockerId && b.blocked_id === blockedId)) {
+        localStore.blocks.push({ blocker_id: blockerId, blocked_id: blockedId });
+      }
+    } else {
+      localStore.blocks = localStore.blocks.filter((b) => !(b.blocker_id === blockerId && b.blocked_id === blockedId));
+    }
+    saveLocalStore();
+  },
+  async getBlockedUsers(blockerId) {
+    if (pool) {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.username, u.display_name, u.avatar_color FROM user_blocks ub
+         INNER JOIN users u ON u.id = ub.blocked_id WHERE ub.blocker_id = $1`,
+        [blockerId],
+      );
+      return rows;
+    }
+    const ids = localStore.blocks.filter((b) => b.blocker_id === blockerId).map((b) => b.blocked_id);
+    return localStore.users.filter((u) => ids.includes(u.id));
   },
   async searchUsers(meId, q) {
     if (pool) {
       const { rows } = q
         ? await pool.query(
-            `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
+            `SELECT id, username, display_name, public_key, avatar_color, show_online, last_seen_at
              FROM users WHERE id <> $1 AND (username ILIKE $2 OR display_name ILIKE $2) LIMIT 30`,
             [meId, `%${q}%`],
           )
         : await pool.query(
-            `SELECT id, username, display_name, public_key, avatar_color, last_seen_at
+            `SELECT id, username, display_name, public_key, avatar_color, show_online, last_seen_at
              FROM users WHERE id <> $1 LIMIT 30`,
             [meId],
           );
@@ -263,7 +347,7 @@ const db = {
       if (convRes.rows.length === 0) return [];
       const convIds = convRes.rows.map((c) => c.id);
       const memRes = await pool.query(
-        `SELECT cm.conversation_id, u.id, u.username, u.display_name, u.public_key, u.avatar_color
+        `SELECT cm.conversation_id, u.id, u.username, u.display_name, u.public_key, u.avatar_color, u.show_online
          FROM conversation_members cm
          INNER JOIN users u ON u.id = cm.user_id
          WHERE cm.conversation_id = ANY($1::int[])`,
@@ -275,29 +359,20 @@ const db = {
             "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1",
             [conv.id],
           );
-          return {
-            conv,
-            members: memRes.rows.filter((m) => m.conversation_id === conv.id),
-            lastMessage: lastRes.rows[0] || null,
-          };
+          return { conv, members: memRes.rows.filter((m) => m.conversation_id === conv.id), lastMessage: lastRes.rows[0] || null };
         }),
       );
     }
-
-    const myConvIds = new Set(
-      localStore.members.filter((m) => m.user_id === meId).map((m) => m.conversation_id),
-    );
-    const convs = localStore.conversations
+    const myConvIds = new Set(localStore.members.filter((m) => m.user_id === meId).map((m) => m.conversation_id));
+    return localStore.conversations
       .filter((c) => myConvIds.has(c.id))
-      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
-
-    return convs.map((conv) => {
-      const memIds = localStore.members.filter((m) => m.conversation_id === conv.id).map((m) => m.user_id);
-      const members = localStore.users.filter((u) => memIds.includes(u.id));
-      const convMsgs = localStore.messages.filter((m) => m.conversation_id === conv.id);
-      const lastMessage = convMsgs.length > 0 ? convMsgs[convMsgs.length - 1] : null;
-      return { conv, members, lastMessage };
-    });
+      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
+      .map((conv) => {
+        const memIds = localStore.members.filter((m) => m.conversation_id === conv.id).map((m) => m.user_id);
+        const members = localStore.users.filter((u) => memIds.includes(u.id));
+        const convMsgs = localStore.messages.filter((m) => m.conversation_id === conv.id);
+        return { conv, members, lastMessage: convMsgs[convMsgs.length - 1] || null };
+      });
   },
   async findOrCreateDirectChat(meId, targetId) {
     if (pool) {
@@ -311,19 +386,14 @@ const db = {
       if (existing.rows[0]) return { conversationId: existing.rows[0].id, created: false };
       const ins = await pool.query("INSERT INTO conversations (type) VALUES ('direct') RETURNING id");
       const convId = ins.rows[0].id;
-      await pool.query(
-        "INSERT INTO conversation_members (conversation_id, user_id) VALUES ($1, $2), ($1, $3)",
-        [convId, meId, targetId],
-      );
+      await pool.query("INSERT INTO conversation_members (conversation_id, user_id) VALUES ($1, $2), ($1, $3)", [convId, meId, targetId]);
       return { conversationId: convId, created: true };
     }
-
     for (const conv of localStore.conversations) {
       if (conv.type !== "direct") continue;
       const memIds = localStore.members.filter((m) => m.conversation_id === conv.id).map((m) => m.user_id);
       if (memIds.includes(meId) && memIds.includes(targetId)) return { conversationId: conv.id, created: false };
     }
-
     const now = new Date().toISOString();
     const convId = localStore.seq.conversations++;
     localStore.conversations.push({ id: convId, type: "direct", title: null, created_at: now, updated_at: now });
@@ -335,10 +405,8 @@ const db = {
   async getConversationMembers(convId) {
     if (pool) {
       const { rows } = await pool.query(
-        `SELECT u.id, u.username, u.display_name, u.public_key, u.avatar_color
-         FROM conversation_members cm
-         INNER JOIN users u ON u.id = cm.user_id
-         WHERE cm.conversation_id = $1`,
+        `SELECT u.id, u.username, u.display_name, u.public_key, u.avatar_color, u.show_online
+         FROM conversation_members cm INNER JOIN users u ON u.id = cm.user_id WHERE cm.conversation_id = $1`,
         [convId],
       );
       return rows;
@@ -348,10 +416,7 @@ const db = {
   },
   async getConversationMessages(convId) {
     if (pool) {
-      const { rows } = await pool.query(
-        "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 200",
-        [convId],
-      );
+      const { rows } = await pool.query("SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 200", [convId]);
       return rows;
     }
     return localStore.messages.filter((m) => m.conversation_id === convId).slice(-200);
@@ -374,9 +439,7 @@ const db = {
       return ins.rows[0];
     }
     if (clientMsgId) {
-      const dup = localStore.messages.find(
-        (m) => m.conversation_id === conversationId && m.sender_id === senderId && m.client_msg_id === clientMsgId,
-      );
+      const dup = localStore.messages.find((m) => m.conversation_id === conversationId && m.sender_id === senderId && m.client_msg_id === clientMsgId);
       if (dup) return dup;
     }
     const now = new Date().toISOString();
@@ -401,45 +464,57 @@ const db = {
     saveLocalStore();
     return msg;
   },
+  async deleteMessage(convId, msgId, requesterId) {
+    if (pool) {
+      const { rows } = await pool.query(
+        "DELETE FROM messages WHERE id = $1 AND conversation_id = $2 AND sender_id = $3 RETURNING id, media_id",
+        [msgId, convId, requesterId],
+      );
+      if (rows[0]?.media_id) {
+        await pool.query("DELETE FROM media_blobs WHERE id = $1", [rows[0].media_id]).catch(() => {});
+      }
+      return rows.length > 0;
+    }
+    const idx = localStore.messages.findIndex((m) => m.id === msgId && m.conversation_id === convId && m.sender_id === requesterId);
+    if (idx === -1) return false;
+    const [removed] = localStore.messages.splice(idx, 1);
+    if (removed?.media_id) localStore.media = localStore.media.filter((b) => b.id !== removed.media_id);
+    saveLocalStore();
+    return true;
+  },
   async markReceipts(convId, readerId, type) {
     const now = new Date().toISOString();
     if (pool) {
-      const q =
-        type === "read"
-          ? `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW()), read_at = COALESCE(read_at, NOW())
-             WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL RETURNING id, sender_id`
-          : `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW())
-             WHERE conversation_id = $1 AND sender_id <> $2 AND delivered_at IS NULL RETURNING id, sender_id`;
+      const q = type === "read"
+        ? `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW()), read_at = COALESCE(read_at, NOW())
+           WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL RETURNING id`
+        : `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW())
+           WHERE conversation_id = $1 AND sender_id <> $2 AND delivered_at IS NULL RETURNING id`;
       const { rows } = await pool.query(q, [convId, readerId]);
       return { ids: rows.map((r) => r.id), timestamp: now };
     }
     const ids = [];
     for (const m of localStore.messages) {
       if (m.conversation_id !== convId || m.sender_id === readerId) continue;
-      if (type === "read" && !m.read_at) {
-        m.delivered_at = m.delivered_at || now;
-        m.read_at = now;
-        ids.push(m.id);
-      } else if (type === "delivered" && !m.delivered_at) {
-        m.delivered_at = now;
-        ids.push(m.id);
-      }
+      if (type === "read" && !m.read_at) { m.delivered_at = m.delivered_at || now; m.read_at = now; ids.push(m.id); }
+      else if (type === "delivered" && !m.delivered_at) { m.delivered_at = now; ids.push(m.id); }
     }
     if (ids.length > 0) saveLocalStore();
     return { ids, timestamp: now };
   },
-  async saveMediaBlob({ id, uploaderId, mimeType, fileName, sizeBytes, ciphertext, nonce }) {
+  async saveMediaBlob({ id, uploaderId, conversationId, mimeType, fileName, sizeBytes, ciphertext, nonce }) {
     if (pool) {
       await pool.query(
-        `INSERT INTO media_blobs (id, uploader_id, mime_type, file_name, size_bytes, ciphertext, nonce)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [id, uploaderId, mimeType, fileName, sizeBytes, ciphertext, nonce],
+        `INSERT INTO media_blobs (id, uploader_id, conversation_id, mime_type, file_name, size_bytes, ciphertext, nonce)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [id, uploaderId, conversationId || null, mimeType, fileName, sizeBytes, ciphertext, nonce],
       );
       return;
     }
     localStore.media.push({
       id,
       uploader_id: uploaderId,
+      conversation_id: conversationId || null,
       mime_type: mimeType,
       file_name: fileName,
       size_bytes: sizeBytes,
@@ -507,9 +582,9 @@ function serializeUser(u) {
     displayName: u.display_name,
     publicKey: u.public_key,
     avatarColor: u.avatar_color,
+    showOnline: u.show_online !== false,
+    showReadReceipts: u.show_read_receipts !== false,
     encryptedKeyBackup: u.encrypted_key_backup ?? null,
-    bio: u.bio ?? "",
-    privacy: u.privacy_json ?? { showLastSeen: true, showReadReceipts: true, showTyping: true },
   };
 }
 
@@ -537,15 +612,9 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 
 async function requireAuth(req, res, next) {
   const header = req.headers.authorization || "";
-  if (!header.startsWith("Bearer ")) {
-    res.status(401).json({ error: "يرجى تسجيل الدخول أولاً" });
-    return;
-  }
+  if (!header.startsWith("Bearer ")) { res.status(401).json({ error: "يرجى تسجيل الدخول أولاً" }); return; }
   const parsed = await verifyAuthToken(header.slice(7).trim());
-  if (!parsed) {
-    res.status(401).json({ error: "انتهت صلاحية الجلسة" });
-    return;
-  }
+  if (!parsed) { res.status(401).json({ error: "انتهت صلاحية الجلسة" }); return; }
   req.auth = parsed;
   next();
 }
@@ -561,7 +630,7 @@ app.use((req, res, next) => {
   if (req.method === "OPTIONS") { res.sendStatus(204); return; }
   next();
 });
-app.use(express.json({ limit: "30mb" }));
+app.use(express.json({ limit: "50mb" }));
 
 app.get("/", (_req, res) => res.json({ ok: true, service: "Wasel Chat Server" }));
 app.get("/api/ping", (_req, res) => res.json({ ok: true, service: "waselchat", time: Date.now() }));
@@ -633,6 +702,35 @@ app.post("/api/auth/reset-password", wrap(async (req, res) => {
   res.json({ token, user: serializeUser(updated), newRecoveryCode });
 }));
 
+app.post("/api/auth/change-password", requireAuth, wrap(async (req, res) => {
+  const schema = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(6) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: "كلمة المرور الجديدة قصيرة" }); return; }
+  const user = await db.findUserById(req.auth.userId);
+  if (!user || !verifySecret(parsed.data.currentPassword, user.password_hash)) {
+    res.status(401).json({ error: "كلمة المرور الحالية غير صحيحة" }); return;
+  }
+  await db.updatePasswordHash(user.id, hashSecret(parsed.data.newPassword));
+  res.json({ ok: true });
+}));
+
+app.post("/api/auth/regenerate-recovery", requireAuth, wrap(async (req, res) => {
+  const schema = z.object({ password: z.string().min(1) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: "كلمة المرور مطلوبة" }); return; }
+  const user = await db.findUserById(req.auth.userId);
+  if (!user || !verifySecret(parsed.data.password, user.password_hash)) {
+    res.status(401).json({ error: "كلمة المرور غير صحيحة" }); return;
+  }
+  const recoveryCode = generateRecoveryCode();
+  await db.updateUserResetPassword(user.id, {
+    passwordHash: user.password_hash,
+    recoveryCodeHash: hashSecret(recoveryCode),
+    publicKey: user.public_key,
+  });
+  res.json({ recoveryCode });
+}));
+
 app.post("/api/auth/backup-key", requireAuth, wrap(async (req, res) => {
   const schema = z.object({ encryptedKeyBackup: z.string().min(16), publicKey: z.string().min(16).optional() });
   const parsed = schema.safeParse(req.body);
@@ -650,105 +748,37 @@ app.get("/api/auth/me", requireAuth, wrap(async (req, res) => {
 app.patch("/api/auth/profile", requireAuth, wrap(async (req, res) => {
   const schema = z.object({
     displayName: z.string().trim().min(1).max(60).optional(),
-    bio: z.string().trim().max(160).optional(),
-    privacy: z.object({
-      showLastSeen: z.boolean(),
-      showReadReceipts: z.boolean(),
-      showTyping: z.boolean(),
-    }).optional(),
+    showOnline: z.boolean().optional(),
+    showReadReceipts: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
-  const user = await db.findUserById(req.auth.userId);
-  if (!user) { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
-  const nextName = parsed.data.displayName ?? user.display_name;
-  const nextBio = parsed.data.bio ?? user.bio ?? "";
-  const nextPrivacy = parsed.data.privacy ?? user.privacy_json ?? { showLastSeen: true, showReadReceipts: true, showTyping: true };
-  if (pool) {
-    const { rows } = await pool.query(
-      "UPDATE users SET display_name = $1, bio = $2, privacy_json = $3 WHERE id = $4 RETURNING *",
-      [nextName, nextBio, JSON.stringify(nextPrivacy), req.auth.userId],
-    );
-    res.json({ user: serializeUser(rows[0]) });
-    return;
-  }
-  user.display_name = nextName;
-  user.bio = nextBio;
-  user.privacy_json = nextPrivacy;
-  saveLocalStore();
-  res.json({ user: serializeUser(user) });
+  const updated = await db.updateUserSettings(req.auth.userId, parsed.data);
+  res.json({ user: serializeUser(updated) });
 }));
 
-app.post("/api/auth/change-password", requireAuth, wrap(async (req, res) => {
-  const schema = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(6) });
+app.get("/api/privacy/blocks", requireAuth, wrap(async (req, res) => {
+  const rows = await db.getBlockedUsers(req.auth.userId);
+  res.json({
+    blocked: rows.map((u) => ({ id: u.id, username: u.username, displayName: u.display_name, avatarColor: u.avatar_color })),
+  });
+}));
+
+app.post("/api/privacy/block", requireAuth, wrap(async (req, res) => {
+  const schema = z.object({ targetUserId: z.number().int().positive(), blocked: z.boolean() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل" }); return; }
-  const user = await db.findUserById(req.auth.userId);
-  if (!user || !verifySecret(parsed.data.currentPassword, user.password_hash)) {
-    res.status(401).json({ error: "كلمة المرور الحالية غير صحيحة" }); return;
-  }
-  const newHash = hashSecret(parsed.data.newPassword);
-  if (pool) {
-    await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [newHash, user.id]);
-  } else {
-    user.password_hash = newHash;
-    saveLocalStore();
-  }
-  res.json({ ok: true });
-}));
-
-app.post("/api/auth/regenerate-recovery", requireAuth, wrap(async (req, res) => {
-  const newCode = generateRecoveryCode();
-  const newHash = hashSecret(newCode);
-  if (pool) {
-    await pool.query("UPDATE users SET recovery_code_hash = $1 WHERE id = $2", [newHash, req.auth.userId]);
-  } else {
-    const user = await db.findUserById(req.auth.userId);
-    if (user) { user.recovery_code_hash = newHash; saveLocalStore(); }
-  }
-  res.json({ recoveryCode: newCode });
-}));
-
-app.delete("/api/auth/account", requireAuth, wrap(async (req, res) => {
-  const me = req.auth.userId;
-  if (pool) {
-    await pool.query("DELETE FROM users WHERE id = $1", [me]);
-  } else {
-    localStore.users = localStore.users.filter((u) => u.id !== me);
-    localStore.members = localStore.members.filter((m) => m.user_id !== me);
-    saveLocalStore();
-  }
-  res.json({ ok: true });
-}));
-
-app.delete("/api/chats/:id/messages/:msgId", requireAuth, wrap(async (req, res) => {
-  const convId = Number(req.params.id);
-  const msgId = Number(req.params.msgId);
-  const me = req.auth.userId;
-  const members = await db.getConversationMembers(convId);
-  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
-  if (pool) {
-    const del = await pool.query(
-      "DELETE FROM messages WHERE id = $1 AND conversation_id = $2 AND sender_id = $3 RETURNING id",
-      [msgId, convId, me],
-    );
-    if (del.rows.length === 0) { res.status(404).json({ error: "لا يمكن حذف هذه الرسالة" }); return; }
-  } else {
-    const idx = localStore.messages.findIndex((m) => m.id === msgId && m.conversation_id === convId && m.sender_id === me);
-    if (idx === -1) { res.status(404).json({ error: "لا يمكن حذف هذه الرسالة" }); return; }
-    localStore.messages.splice(idx, 1);
-    saveLocalStore();
-  }
-  for (const m of members) io.to(`user:${m.id}`).emit("message:deleted", { conversationId: convId, messageId: msgId });
+  if (!parsed.success) { res.status(400).json({ error: "طلب غير صالح" }); return; }
+  await db.setBlock(req.auth.userId, parsed.data.targetUserId, parsed.data.blocked);
   res.json({ ok: true });
 }));
 
 const onlineSockets = new Map();
-const isUserOnline = (userId) => (onlineSockets.get(userId)?.size ?? 0) > 0;
+const isUserOnline = (u) => (u.show_online !== false) && (onlineSockets.get(u.id)?.size ?? 0) > 0;
 
 const io = new SocketIOServer(httpServer, {
   cors: { origin: process.env.CORS_ORIGIN || "*", methods: ["GET", "POST"] },
   transports: ["websocket", "polling"],
+  maxHttpBufferSize: 50 * 1024 * 1024,
 });
 
 io.use(async (socket, next) => {
@@ -807,7 +837,7 @@ app.get("/api/users/search", requireAuth, wrap(async (req, res) => {
       publicKey: u.public_key,
       avatarColor: u.avatar_color,
       lastSeenAt: u.last_seen_at,
-      online: isUserOnline(u.id),
+      online: isUserOnline(u),
     })),
   });
 }));
@@ -826,7 +856,7 @@ app.get("/api/chats", requireAuth, wrap(async (req, res) => {
         displayName: m.display_name,
         publicKey: m.public_key,
         avatarColor: m.avatar_color,
-        online: isUserOnline(m.id),
+        online: isUserOnline(m),
       })),
       lastMessage: lastMessage ? serializeMessage(lastMessage) : null,
     })),
@@ -841,6 +871,7 @@ app.post("/api/chats/direct", requireAuth, wrap(async (req, res) => {
   const targetId = parsed.data.targetUserId;
   if (me === targetId) { res.status(400).json({ error: "لا يمكنك مراسلة نفسك" }); return; }
   if (!(await db.findUserById(targetId))) { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
+  if (await db.isBlocked(me, targetId)) { res.status(403).json({ error: "المراسلة محظورة بينكما" }); return; }
   const { conversationId, created } = await db.findOrCreateDirectChat(me, targetId);
   res.status(created ? 201 : 200).json({ conversationId });
 }));
@@ -850,7 +881,7 @@ app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
   const me = req.auth.userId;
   if (!Number.isInteger(convId) || convId <= 0) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const members = await db.getConversationMembers(convId);
-  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح لك بدخول هذه المحادثة" }); return; }
   const msgs = await db.getConversationMessages(convId);
   res.json({
     chat: {
@@ -861,7 +892,7 @@ app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
         displayName: m.display_name,
         publicKey: m.public_key,
         avatarColor: m.avatar_color,
-        online: isUserOnline(m.id),
+        online: isUserOnline(m),
       })),
     },
     messages: msgs.map(serializeMessage),
@@ -874,7 +905,7 @@ app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
   if (!Number.isInteger(convId) || convId <= 0) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const schema = z.object({
     clientMsgId: z.string().max(64).optional(),
-    msgType: z.enum(["text", "image", "video", "audio", "music", "file"]).optional(),
+    msgType: z.enum(["text", "image", "video", "audio", "file"]).optional(),
     mediaId: z.string().max(64).optional(),
     ciphertext: z.string().min(4),
     nonce: z.string().min(8),
@@ -885,11 +916,27 @@ app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
   if (!parsed.success) { res.status(400).json({ error: "صيغة الرسالة غير صالحة" }); return; }
   const members = await db.getConversationMembers(convId);
   if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
-
+  for (const m of members) {
+    if (m.id !== me && (await db.isBlocked(me, m.id))) {
+      res.status(403).json({ error: "تعذر الإرسال بسبب حظر المستخدم" }); return;
+    }
+  }
   const row = await db.createMessage({ conversationId: convId, senderId: me, ...parsed.data });
   const saved = serializeMessage(row);
   for (const m of members) io.to(`user:${m.id}`).emit("message:new", saved);
   res.status(201).json({ message: saved });
+}));
+
+app.delete("/api/chats/:id/messages/:msgId", requireAuth, wrap(async (req, res) => {
+  const convId = Number(req.params.id);
+  const msgId = Number(req.params.msgId);
+  const me = req.auth.userId;
+  const members = await db.getConversationMembers(convId);
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
+  const deleted = await db.deleteMessage(convId, msgId, me);
+  if (!deleted) { res.status(404).json({ error: "الرسالة غير موجودة أو ليست من إرسالك" }); return; }
+  for (const m of members) io.to(`user:${m.id}`).emit("message:deleted", { conversationId: convId, messageId: msgId });
+  res.json({ ok: true });
 }));
 
 app.post("/api/chats/:id/receipt", requireAuth, wrap(async (req, res) => {
@@ -897,12 +944,14 @@ app.post("/api/chats/:id/receipt", requireAuth, wrap(async (req, res) => {
   const me = req.auth.userId;
   const schema = z.object({ type: z.enum(["delivered", "read"]) });
   const parsed = schema.safeParse(req.body);
-  if (!Number.isInteger(convId) || convId <= 0 || !parsed.success) {
-    res.status(400).json({ error: "طلب غير صالح" }); return;
-  }
+  if (!Number.isInteger(convId) || convId <= 0 || !parsed.success) { res.status(400).json({ error: "طلب غير صالح" }); return; }
   const members = await db.getConversationMembers(convId);
   if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
-
+  const meUser = await db.findUserById(me);
+  if (parsed.data.type === "read" && meUser?.show_read_receipts === false) {
+    res.json({ ok: true, count: 0 });
+    return;
+  }
   const { ids, timestamp } = await db.markReceipts(convId, me, parsed.data.type);
   if (ids.length > 0) {
     for (const m of members) {
@@ -921,14 +970,15 @@ app.post("/api/chats/:id/receipt", requireAuth, wrap(async (req, res) => {
 
 app.post("/api/media", requireAuth, wrap(async (req, res) => {
   const schema = z.object({
+    conversationId: z.number().int().positive().optional(),
     ciphertext: z.string().min(4),
     nonce: z.string().min(8),
     mimeType: z.string().min(1).max(120),
     fileName: z.string().min(1).max(200),
-    sizeBytes: z.number().int().nonnegative().max(22 * 1024 * 1024),
+    sizeBytes: z.number().int().nonnegative().max(35 * 1024 * 1024),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ error: "حجم أو صيغة الملف غير مدعومة (الحد الأقصى 10MB)" }); return; }
+  if (!parsed.success) { res.status(400).json({ error: "حجم الملف يتجاوز الحد المسموح (35MB)" }); return; }
   const id = crypto.randomUUID();
   await db.saveMediaBlob({ id, uploaderId: req.auth.userId, ...parsed.data });
   res.status(201).json({ mediaId: id });
@@ -936,7 +986,13 @@ app.post("/api/media", requireAuth, wrap(async (req, res) => {
 
 app.get("/api/media/:id", requireAuth, wrap(async (req, res) => {
   const blob = await db.getMediaBlob(req.params.id);
-  if (!blob) { res.status(404).json({ error: "الملف غير موجود" }); return; }
+  if (!blob) { res.status(404).json({ error: "الملف غير موجود أو انتهت مدة الـ 3 أيام" }); return; }
+  if (blob.conversation_id) {
+    const members = await db.getConversationMembers(blob.conversation_id);
+    if (!members.some((m) => m.id === req.auth.userId)) {
+      res.status(403).json({ error: "غير مصرح لك بتحميل هذا الملف" }); return;
+    }
+  }
   res.json({
     id: blob.id,
     mimeType: blob.mime_type,
@@ -956,15 +1012,7 @@ const port = Number(process.env.PORT || 3000);
 initStorage()
   .then(() => {
     httpServer.listen(port, "0.0.0.0", () => {
-      console.log(`\n🚀 [server-waselchat] يعمل على المنفذ ${port}`);
-      const nets = os.networkInterfaces();
-      for (const name of Object.keys(nets)) {
-        for (const net of nets[name] || []) {
-          if (net.family === "IPv4" && !net.internal) {
-            console.log(`   • LAN: http://${net.address}:${port}`);
-          }
-        }
-      }
+      console.log(`🚀 [server-waselchat] listening on 0.0.0.0:${port}`);
     });
   })
   .catch((err) => {
