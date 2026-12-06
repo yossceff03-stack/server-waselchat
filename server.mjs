@@ -22,6 +22,7 @@ let localStore = {
   conversations: [],
   members: [],
   messages: [],
+  media: [],
 };
 
 function saveLocalStore() {
@@ -68,10 +69,30 @@ async function initStorage() {
         id SERIAL PRIMARY KEY,
         conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        client_msg_id VARCHAR(64),
+        msg_type VARCHAR(16) NOT NULL DEFAULT 'text',
+        media_id VARCHAR(64),
         ciphertext TEXT NOT NULL,
         nonce TEXT NOT NULL,
         sender_public_key TEXT NOT NULL,
         encrypted_keys JSONB NOT NULL,
+        delivered_at TIMESTAMPTZ,
+        read_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS client_msg_id VARCHAR(64);
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS msg_type VARCHAR(16) NOT NULL DEFAULT 'text';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_id VARCHAR(64);
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+      CREATE TABLE IF NOT EXISTS media_blobs (
+        id VARCHAR(64) PRIMARY KEY,
+        uploader_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        mime_type TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        ciphertext TEXT NOT NULL,
+        nonce TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
@@ -81,7 +102,8 @@ async function initStorage() {
 
   if (fs.existsSync(DATA_FILE)) {
     try {
-      localStore = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+      localStore = { media: [], ...parsed };
     } catch {
       saveLocalStore();
     }
@@ -268,9 +290,7 @@ const db = {
       .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
 
     return convs.map((conv) => {
-      const memIds = localStore.members
-        .filter((m) => m.conversation_id === conv.id)
-        .map((m) => m.user_id);
+      const memIds = localStore.members.filter((m) => m.conversation_id === conv.id).map((m) => m.user_id);
       const members = localStore.users.filter((u) => memIds.includes(u.id));
       const convMsgs = localStore.messages.filter((m) => m.conversation_id === conv.id);
       const lastMessage = convMsgs.length > 0 ? convMsgs[convMsgs.length - 1] : null;
@@ -298,12 +318,8 @@ const db = {
 
     for (const conv of localStore.conversations) {
       if (conv.type !== "direct") continue;
-      const memIds = localStore.members
-        .filter((m) => m.conversation_id === conv.id)
-        .map((m) => m.user_id);
-      if (memIds.includes(meId) && memIds.includes(targetId)) {
-        return { conversationId: conv.id, created: false };
-      }
+      const memIds = localStore.members.filter((m) => m.conversation_id === conv.id).map((m) => m.user_id);
+      if (memIds.includes(meId) && memIds.includes(targetId)) return { conversationId: conv.id, created: false };
     }
 
     const now = new Date().toISOString();
@@ -325,40 +341,56 @@ const db = {
       );
       return rows;
     }
-    const memIds = localStore.members
-      .filter((m) => m.conversation_id === convId)
-      .map((m) => m.user_id);
+    const memIds = localStore.members.filter((m) => m.conversation_id === convId).map((m) => m.user_id);
     return localStore.users.filter((u) => memIds.includes(u.id));
   },
   async getConversationMessages(convId) {
     if (pool) {
       const { rows } = await pool.query(
-        "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 100",
+        "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id ASC LIMIT 200",
         [convId],
       );
       return rows;
     }
-    return localStore.messages.filter((m) => m.conversation_id === convId).slice(-100);
+    return localStore.messages.filter((m) => m.conversation_id === convId).slice(-200);
   },
-  async createMessage({ conversationId, senderId, ciphertext, nonce, senderPublicKey, encryptedKeys }) {
+  async createMessage({ conversationId, senderId, clientMsgId, msgType, mediaId, ciphertext, nonce, senderPublicKey, encryptedKeys }) {
     if (pool) {
+      if (clientMsgId) {
+        const dup = await pool.query(
+          "SELECT * FROM messages WHERE conversation_id = $1 AND sender_id = $2 AND client_msg_id = $3 LIMIT 1",
+          [conversationId, senderId, clientMsgId],
+        );
+        if (dup.rows[0]) return dup.rows[0];
+      }
       const ins = await pool.query(
-        `INSERT INTO messages (conversation_id, sender_id, ciphertext, nonce, sender_public_key, encrypted_keys)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-        [conversationId, senderId, ciphertext, nonce, senderPublicKey, JSON.stringify(encryptedKeys)],
+        `INSERT INTO messages (conversation_id, sender_id, client_msg_id, msg_type, media_id, ciphertext, nonce, sender_public_key, encrypted_keys)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+        [conversationId, senderId, clientMsgId || null, msgType || "text", mediaId || null, ciphertext, nonce, senderPublicKey, JSON.stringify(encryptedKeys)],
       );
       await pool.query("UPDATE conversations SET updated_at = NOW() WHERE id = $1", [conversationId]);
       return ins.rows[0];
+    }
+    if (clientMsgId) {
+      const dup = localStore.messages.find(
+        (m) => m.conversation_id === conversationId && m.sender_id === senderId && m.client_msg_id === clientMsgId,
+      );
+      if (dup) return dup;
     }
     const now = new Date().toISOString();
     const msg = {
       id: localStore.seq.messages++,
       conversation_id: conversationId,
       sender_id: senderId,
+      client_msg_id: clientMsgId || null,
+      msg_type: msgType || "text",
+      media_id: mediaId || null,
       ciphertext,
       nonce,
       sender_public_key: senderPublicKey,
       encrypted_keys: encryptedKeys,
+      delivered_at: null,
+      read_at: null,
       created_at: now,
     };
     localStore.messages.push(msg);
@@ -366,6 +398,61 @@ const db = {
     if (conv) conv.updated_at = now;
     saveLocalStore();
     return msg;
+  },
+  async markReceipts(convId, readerId, type) {
+    const now = new Date().toISOString();
+    if (pool) {
+      const q =
+        type === "read"
+          ? `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW()), read_at = COALESCE(read_at, NOW())
+             WHERE conversation_id = $1 AND sender_id <> $2 AND read_at IS NULL RETURNING id, sender_id`
+          : `UPDATE messages SET delivered_at = COALESCE(delivered_at, NOW())
+             WHERE conversation_id = $1 AND sender_id <> $2 AND delivered_at IS NULL RETURNING id, sender_id`;
+      const { rows } = await pool.query(q, [convId, readerId]);
+      return { ids: rows.map((r) => r.id), timestamp: now };
+    }
+    const ids = [];
+    for (const m of localStore.messages) {
+      if (m.conversation_id !== convId || m.sender_id === readerId) continue;
+      if (type === "read" && !m.read_at) {
+        m.delivered_at = m.delivered_at || now;
+        m.read_at = now;
+        ids.push(m.id);
+      } else if (type === "delivered" && !m.delivered_at) {
+        m.delivered_at = now;
+        ids.push(m.id);
+      }
+    }
+    if (ids.length > 0) saveLocalStore();
+    return { ids, timestamp: now };
+  },
+  async saveMediaBlob({ id, uploaderId, mimeType, fileName, sizeBytes, ciphertext, nonce }) {
+    if (pool) {
+      await pool.query(
+        `INSERT INTO media_blobs (id, uploader_id, mime_type, file_name, size_bytes, ciphertext, nonce)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [id, uploaderId, mimeType, fileName, sizeBytes, ciphertext, nonce],
+      );
+      return;
+    }
+    localStore.media.push({
+      id,
+      uploader_id: uploaderId,
+      mime_type: mimeType,
+      file_name: fileName,
+      size_bytes: sizeBytes,
+      ciphertext,
+      nonce,
+      created_at: new Date().toISOString(),
+    });
+    saveLocalStore();
+  },
+  async getMediaBlob(id) {
+    if (pool) {
+      const { rows } = await pool.query("SELECT * FROM media_blobs WHERE id = $1 LIMIT 1", [id]);
+      return rows[0] || null;
+    }
+    return localStore.media.find((m) => m.id === id) || null;
   },
 };
 
@@ -425,25 +512,23 @@ function serializeUser(u) {
 function serializeMessage(m) {
   return {
     id: m.id,
+    clientMsgId: m.client_msg_id ?? null,
     conversationId: m.conversation_id,
     senderId: m.sender_id,
+    msgType: m.msg_type ?? "text",
+    mediaId: m.media_id ?? null,
     ciphertext: m.ciphertext,
     nonce: m.nonce,
     senderPublicKey: m.sender_public_key,
     encryptedKeys: m.encrypted_keys,
+    deliveredAt: m.delivered_at ?? null,
+    readAt: m.read_at ?? null,
     createdAt: m.created_at,
   };
 }
 
 const AVATAR_COLORS = ["#69E5C1", "#F4B8A6", "#A9C7FF", "#FFD68A", "#D6C0F7", "#B9E2C2"];
-const usernameSchema = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .min(3, "اسم المستخدم يجب أن يكون 3 أحرف على الأقل")
-  .max(32, "اسم المستخدم طويل جداً")
-  .regex(/^[a-z0-9_.]+$/, "يسمح فقط بالأحرف الإنجليزية والأرقام والنقطة والشرطة السفلية");
-
+const usernameSchema = z.string().trim().toLowerCase().min(3).max(32).regex(/^[a-z0-9_.]+$/);
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 async function requireAuth(req, res, next) {
@@ -454,7 +539,7 @@ async function requireAuth(req, res, next) {
   }
   const parsed = await verifyAuthToken(header.slice(7).trim());
   if (!parsed) {
-    res.status(401).json({ error: "انتهت صلاحية الجلسة، أعد تسجيل الدخول" });
+    res.status(401).json({ error: "انتهت صلاحية الجلسة" });
     return;
   }
   req.auth = parsed;
@@ -469,13 +554,10 @@ app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", process.env.CORS_ORIGIN || "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Wasel-Proxy, X-Wasel-Target");
-  if (req.method === "OPTIONS") {
-    res.sendStatus(204);
-    return;
-  }
+  if (req.method === "OPTIONS") { res.sendStatus(204); return; }
   next();
 });
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "15mb" }));
 
 app.get("/", (_req, res) => res.json({ ok: true, service: "Wasel Chat Server" }));
 app.get("/api/ping", (_req, res) => res.json({ ok: true, service: "waselchat", time: Date.now() }));
@@ -484,20 +566,14 @@ app.get("/api/health", (_req, res) => res.json({ ok: true, timestamp: Date.now()
 app.post("/api/auth/register", wrap(async (req, res) => {
   const schema = z.object({
     username: usernameSchema,
-    password: z.string().min(6, "كلمة المرور يجب أن تكون 6 أحرف على الأقل"),
+    password: z.string().min(6),
     displayName: z.string().trim().min(1).max(60).optional(),
-    publicKey: z.string().min(16, "مفتاح التشفير الطرفي مطلوب"),
+    publicKey: z.string().min(16),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
   const { username, password, displayName, publicKey } = parsed.data;
-  if (await db.findUserByUsername(username)) {
-    res.status(409).json({ error: "اسم المستخدم محجوز بالفعل" });
-    return;
-  }
+  if (await db.findUserByUsername(username)) { res.status(409).json({ error: "اسم المستخدم محجوز بالفعل" }); return; }
   const recoveryCode = generateRecoveryCode();
   const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
   const user = await db.createUser({
@@ -513,21 +589,13 @@ app.post("/api/auth/register", wrap(async (req, res) => {
 }));
 
 app.post("/api/auth/login", wrap(async (req, res) => {
-  const schema = z.object({
-    username: usernameSchema,
-    password: z.string().min(1, "كلمة المرور مطلوبة"),
-    publicKey: z.string().min(16).optional(),
-  });
+  const schema = z.object({ username: usernameSchema, password: z.string().min(1), publicKey: z.string().min(16).optional() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
   const { username, password, publicKey } = parsed.data;
   let user = await db.findUserByUsername(username);
   if (!user || !verifySecret(password, user.password_hash)) {
-    res.status(401).json({ error: "اسم المستخدم أو كلمة المرور غير صحيحة" });
-    return;
+    res.status(401).json({ error: "اسم المستخدم أو كلمة المرور غير صحيحة" }); return;
   }
   if (publicKey && publicKey !== user.public_key && !user.encrypted_key_backup) {
     user = await db.updateUserOnLogin(user.id, publicKey);
@@ -539,20 +607,16 @@ app.post("/api/auth/login", wrap(async (req, res) => {
 app.post("/api/auth/reset-password", wrap(async (req, res) => {
   const schema = z.object({
     username: usernameSchema,
-    recoveryCode: z.string().min(8, "رمز الاسترداد غير صالح"),
-    newPassword: z.string().min(6, "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل"),
+    recoveryCode: z.string().min(8),
+    newPassword: z.string().min(6),
     publicKey: z.string().min(16).optional(),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? "بيانات غير صالحة" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
   const { username, recoveryCode, newPassword, publicKey } = parsed.data;
   const user = await db.findUserByUsername(username);
   if (!user || !verifySecret(recoveryCode.trim().toUpperCase(), user.recovery_code_hash)) {
-    res.status(401).json({ error: "اسم المستخدم أو رمز الاسترداد غير صحيح" });
-    return;
+    res.status(401).json({ error: "اسم المستخدم أو رمز الاسترداد غير صحيح" }); return;
   }
   const newRecoveryCode = generateRecoveryCode();
   const nextPubKey = publicKey && !user.encrypted_key_backup ? publicKey : user.public_key;
@@ -568,30 +632,21 @@ app.post("/api/auth/reset-password", wrap(async (req, res) => {
 app.post("/api/auth/backup-key", requireAuth, wrap(async (req, res) => {
   const schema = z.object({ encryptedKeyBackup: z.string().min(16), publicKey: z.string().min(16).optional() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "بيانات النسخ الاحتياطي غير صالحة" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "بيانات غير صالحة" }); return; }
   await db.updateUserBackupKey(req.auth.userId, parsed.data);
   res.json({ ok: true });
 }));
 
 app.get("/api/auth/me", requireAuth, wrap(async (req, res) => {
   const user = await db.findUserById(req.auth.userId);
-  if (!user) {
-    res.status(404).json({ error: "المستخدم غير موجود" });
-    return;
-  }
+  if (!user) { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
   res.json({ user: serializeUser(user) });
 }));
 
 app.patch("/api/auth/profile", requireAuth, wrap(async (req, res) => {
   const schema = z.object({ displayName: z.string().trim().min(1).max(60) });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "الاسم غير صالح" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "الاسم غير صالح" }); return; }
   const updated = await db.updateDisplayName(req.auth.userId, parsed.data.displayName);
   res.json({ user: serializeUser(updated) });
 }));
@@ -689,21 +744,11 @@ app.get("/api/chats", requireAuth, wrap(async (req, res) => {
 app.post("/api/chats/direct", requireAuth, wrap(async (req, res) => {
   const schema = z.object({ targetUserId: z.number().int().positive() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "معرف المستخدم غير صالح" });
-    return;
-  }
+  if (!parsed.success) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const me = req.auth.userId;
   const targetId = parsed.data.targetUserId;
-  if (me === targetId) {
-    res.status(400).json({ error: "لا يمكنك بدء محادثة مع نفسك" });
-    return;
-  }
-  const target = await db.findUserById(targetId);
-  if (!target) {
-    res.status(404).json({ error: "المستخدم غير موجود" });
-    return;
-  }
+  if (me === targetId) { res.status(400).json({ error: "لا يمكنك مراسلة نفسك" }); return; }
+  if (!(await db.findUserById(targetId))) { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
   const { conversationId, created } = await db.findOrCreateDirectChat(me, targetId);
   res.status(created ? 201 : 200).json({ conversationId });
 }));
@@ -711,15 +756,9 @@ app.post("/api/chats/direct", requireAuth, wrap(async (req, res) => {
 app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
   const convId = Number(req.params.id);
   const me = req.auth.userId;
-  if (!Number.isInteger(convId) || convId <= 0) {
-    res.status(400).json({ error: "معرف المحادثة غير صالح" });
-    return;
-  }
+  if (!Number.isInteger(convId) || convId <= 0) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const members = await db.getConversationMembers(convId);
-  if (!members.some((m) => m.id === me)) {
-    res.status(403).json({ error: "غير مصرح لك بالوصول لهذه المحادثة" });
-    return;
-  }
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
   const msgs = await db.getConversationMessages(convId);
   res.json({
     chat: {
@@ -740,36 +779,80 @@ app.get("/api/chats/:id", requireAuth, wrap(async (req, res) => {
 app.post("/api/chats/:id/messages", requireAuth, wrap(async (req, res) => {
   const convId = Number(req.params.id);
   const me = req.auth.userId;
-  if (!Number.isInteger(convId) || convId <= 0) {
-    res.status(400).json({ error: "معرف المحادثة غير صالح" });
-    return;
-  }
+  if (!Number.isInteger(convId) || convId <= 0) { res.status(400).json({ error: "معرف غير صالح" }); return; }
   const schema = z.object({
+    clientMsgId: z.string().max(64).optional(),
+    msgType: z.enum(["text", "image", "audio", "file"]).optional(),
+    mediaId: z.string().max(64).optional(),
     ciphertext: z.string().min(4),
     nonce: z.string().min(8),
     senderPublicKey: z.string().min(16),
     encryptedKeys: z.record(z.string(), z.object({ nonce: z.string().min(8), key: z.string().min(8) })),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "صيغة الرسالة المشفرة غير صالحة" });
-    return;
+  if (!parsed.success) { res.status(400).json({ error: "صيغة الرسالة غير صالحة" }); return; }
+  const members = await db.getConversationMembers(convId);
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
+
+  const row = await db.createMessage({ conversationId: convId, senderId: me, ...parsed.data });
+  const saved = serializeMessage(row);
+  for (const m of members) io.to(`user:${m.id}`).emit("message:new", saved);
+  res.status(201).json({ message: saved });
+}));
+
+app.post("/api/chats/:id/receipt", requireAuth, wrap(async (req, res) => {
+  const convId = Number(req.params.id);
+  const me = req.auth.userId;
+  const schema = z.object({ type: z.enum(["delivered", "read"]) });
+  const parsed = schema.safeParse(req.body);
+  if (!Number.isInteger(convId) || convId <= 0 || !parsed.success) {
+    res.status(400).json({ error: "طلب غير صالح" }); return;
   }
   const members = await db.getConversationMembers(convId);
-  if (!members.some((m) => m.id === me)) {
-    res.status(403).json({ error: "غير مصرح لك بالإرسال في هذه المحادثة" });
-    return;
+  if (!members.some((m) => m.id === me)) { res.status(403).json({ error: "غير مصرح" }); return; }
+
+  const { ids, timestamp } = await db.markReceipts(convId, me, parsed.data.type);
+  if (ids.length > 0) {
+    for (const m of members) {
+      if (m.id !== me) {
+        io.to(`user:${m.id}`).emit("message:receipt", {
+          conversationId: convId,
+          type: parsed.data.type,
+          messageIds: ids,
+          timestamp,
+        });
+      }
+    }
   }
-  const row = await db.createMessage({
-    conversationId: convId,
-    senderId: me,
-    ...parsed.data,
+  res.json({ ok: true, count: ids.length });
+}));
+
+app.post("/api/media", requireAuth, wrap(async (req, res) => {
+  const schema = z.object({
+    ciphertext: z.string().min(4),
+    nonce: z.string().min(8),
+    mimeType: z.string().min(1).max(120),
+    fileName: z.string().min(1).max(200),
+    sizeBytes: z.number().int().nonnegative().max(11 * 1024 * 1024),
   });
-  const saved = serializeMessage(row);
-  for (const m of members) {
-    io.to(`user:${m.id}`).emit("message:new", saved);
-  }
-  res.status(201).json({ message: saved });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: "حجم أو صيغة الملف غير مدعومة (الحد الأقصى 10MB)" }); return; }
+  const id = crypto.randomUUID();
+  await db.saveMediaBlob({ id, uploaderId: req.auth.userId, ...parsed.data });
+  res.status(201).json({ mediaId: id });
+}));
+
+app.get("/api/media/:id", requireAuth, wrap(async (req, res) => {
+  const blob = await db.getMediaBlob(req.params.id);
+  if (!blob) { res.status(404).json({ error: "الملف غير موجود" }); return; }
+  res.json({
+    id: blob.id,
+    mimeType: blob.mime_type,
+    fileName: blob.file_name,
+    sizeBytes: blob.size_bytes,
+    ciphertext: blob.ciphertext,
+    nonce: blob.nonce,
+  });
 }));
 
 app.use((err, _req, res, _next) => {
@@ -781,13 +864,12 @@ const port = Number(process.env.PORT || 3000);
 initStorage()
   .then(() => {
     httpServer.listen(port, "0.0.0.0", () => {
-      console.log(`\n🚀 [server-waselchat] يعمل الآن على المنفذ ${port}`);
-      console.log(`   • على نفس الهاتف: http://127.0.0.1:${port}`);
+      console.log(`\n🚀 [server-waselchat] يعمل على المنفذ ${port}`);
       const nets = os.networkInterfaces();
       for (const name of Object.keys(nets)) {
         for (const net of nets[name] || []) {
           if (net.family === "IPv4" && !net.internal) {
-            console.log(`   • على شبكة الواي فاي: http://${net.address}:${port}`);
+            console.log(`   • LAN: http://${net.address}:${port}`);
           }
         }
       }
